@@ -1,0 +1,44 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: paysecure
+  labels:
+    name: paysecure
+    compliance: pci-dss
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: paysecure-app
+  namespace: paysecure
+  annotations:
+    eks.amazonaws.com/role-arn: "${APP_SA_ROLE_ARN}"
+  labels:
+    app: paysecure-api
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: paysecure-app-role
+  namespace: paysecure
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "list"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: []  # No secret access from pod - use IRSA + AWS Secrets Manager
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: paysecure-app-rolebinding
+  namespace: paysecure
+subjects:
+  - kind: ServiceAccount
+    name: paysecure-app
+    namespace: paysecure
+roleRef:
+  kind: Role
+  apiGroup: rbac.authorization.k8s.io
+  name: paysecure-app-role

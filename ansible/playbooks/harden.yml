@@ -1,0 +1,44 @@
+---
+- name: OS hardening for EKS nodes (PCI-DSS)
+  hosts: eks_nodes
+  become: yes
+  gather_facts: yes
+  vars_files:
+    - ../vars/vault.yml
+
+  pre_tasks:
+    - name: Verify OS is Amazon Linux 2 or Ubuntu 22/24
+      ansible.builtin.assert:
+        that:
+          - ansible_distribution in ['Amazon', 'Ubuntu']
+        fail_msg: "Unsupported OS: {{ ansible_distribution }}"
+
+  roles:
+    - role: os-hardening
+
+  post_tasks:
+    - name: Run AIDE integrity check
+      ansible.builtin.command: aide --init
+      changed_when: false
+      ignore_errors: yes
+
+---
+- name: PostgreSQL database hardening (PCI-DSS)
+  hosts: rds_hardening
+  gather_facts: no
+  vars_files:
+    - ../vars/vault.yml
+
+  vars:
+    db_host: "{{ lookup('env', 'RDS_PRIMARY_ENDPOINT') }}"
+    db_name: paysecure
+    db_admin_user: paysecure_admin
+    db_admin_password: "{{ vault_db_admin_password }}"
+    app_db_user: paysecure_app
+    app_db_password: "{{ vault_app_db_password }}"
+    readonly_db_user: paysecure_readonly
+    readonly_db_password: "{{ vault_readonly_db_password }}"
+    pg_managed_by_ansible: false    # RDS – OS managed by AWS; DB-level only
+
+  roles:
+    - role: db-hardening

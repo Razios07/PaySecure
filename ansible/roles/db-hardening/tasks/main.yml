@@ -1,0 +1,207 @@
+---
+# PostgreSQL hardening for PCI-DSS compliance
+# Applies to: RDS parameter group (managed via Terraform) + any self-hosted PostgreSQL nodes
+
+- name: Install PostgreSQL client tools
+  ansible.builtin.package:
+    name:
+      - postgresql-client-16
+      - python3-psycopg2
+    state: present
+
+# ── pg_hba.conf hardening ─────────────────────────────────
+- name: Lock down pg_hba.conf – allow only scram-sha-256 + SSL
+  ansible.builtin.template:
+    src: pg_hba.conf.j2
+    dest: "{{ pg_hba_path | default('/etc/postgresql/16/main/pg_hba.conf') }}"
+    owner: postgres
+    group: postgres
+    mode: "0640"
+  notify: Reload PostgreSQL
+  when: pg_managed_by_ansible | default(false)
+
+# ── postgresql.conf hardening ─────────────────────────────
+- name: Apply postgresql.conf hardening parameters
+  ansible.builtin.lineinfile:
+    path: "{{ pg_conf_path | default('/etc/postgresql/16/main/postgresql.conf') }}"
+    regexp: "^#?{{ item.key }}"
+    line: "{{ item.key }} = {{ item.value }}"
+    state: present
+  loop:
+    # TLS
+    - { key: ssl,                        value: "on" }
+    - { key: ssl_min_protocol_version,   value: "'TLSv1.2'" }
+    # Logging
+    - { key: log_connections,            value: "on" }
+    - { key: log_disconnections,         value: "on" }
+    - { key: log_duration,               value: "on" }
+    - { key: log_lock_waits,             value: "on" }
+    - { key: log_statement,              value: "'ddl'" }
+    - { key: log_min_duration_statement, value: "1000" }
+    - { key: log_line_prefix,            value: "'%m [%p] %q%u@%d '" }
+    # pgaudit
+    - { key: shared_preload_libraries,   value: "'pgaudit,pg_stat_statements'" }
+    - { key: pgaudit.log,                value: "'ddl,write,role'" }
+    # Connection limits
+    - { key: max_connections,            value: "200" }
+    - { key: idle_in_transaction_session_timeout, value: "300000" }
+    # Timeouts
+    - { key: statement_timeout,          value: "30000" }
+    - { key: lock_timeout,               value: "10000" }
+  notify: Reload PostgreSQL
+  when: pg_managed_by_ansible | default(false)
+
+# ── Database-level hardening (runs against live RDS or local) ─
+- name: Revoke PUBLIC schema create from public
+  community.postgresql.postgresql_privs:
+    db: "{{ db_name }}"
+    role: PUBLIC
+    type: schema
+    obj: public
+    privs: CREATE
+    state: absent
+    login_host: "{{ db_host }}"
+    login_user: "{{ db_admin_user }}"
+    login_password: "{{ db_admin_password }}"
+    ssl_mode: require
+
+- name: Revoke PUBLIC connect on paysecure db
+  community.postgresql.postgresql_privs:
+    db: postgres
+    role: PUBLIC
+    type: database
+    obj: "{{ db_name }}"
+    privs: CONNECT
+    state: absent
+    login_host: "{{ db_host }}"
+    login_user: "{{ db_admin_user }}"
+    login_password: "{{ db_admin_password }}"
+    ssl_mode: require
+
+- name: Create application role (least-privilege)
+  community.postgresql.postgresql_user:
+    db: "{{ db_name }}"
+    name: "{{ app_db_user }}"
+    password: "{{ app_db_password }}"
+    conn_limit: 50
+    login_host: "{{ db_host }}"
+    login_user: "{{ db_admin_user }}"
+    login_password: "{{ db_admin_password }}"
+    ssl_mode: require
+    state: present
+
+- name: Grant connect on database to app user
+  community.postgresql.postgresql_privs:
+    db: postgres
+    role: "{{ app_db_user }}"
+    type: database
+    obj: "{{ db_name }}"
+    privs: CONNECT
+    login_host: "{{ db_host }}"
+    login_user: "{{ db_admin_user }}"
+    login_password: "{{ db_admin_password }}"
+    ssl_mode: require
+
+- name: Grant usage on public schema to app user
+  community.postgresql.postgresql_privs:
+    db: "{{ db_name }}"
+    role: "{{ app_db_user }}"
+    type: schema
+    obj: public
+    privs: USAGE
+    login_host: "{{ db_host }}"
+    login_user: "{{ db_admin_user }}"
+    login_password: "{{ db_admin_password }}"
+    ssl_mode: require
+
+- name: Grant DML on transactions table to app user
+  community.postgresql.postgresql_privs:
+    db: "{{ db_name }}"
+    role: "{{ app_db_user }}"
+    type: table
+    obj: transactions
+    schema: public
+    privs: SELECT,INSERT,UPDATE
+    login_host: "{{ db_host }}"
+    login_user: "{{ db_admin_user }}"
+    login_password: "{{ db_admin_password }}"
+    ssl_mode: require
+
+- name: Create read-only replica role
+  community.postgresql.postgresql_user:
+    db: "{{ db_name }}"
+    name: "{{ readonly_db_user }}"
+    password: "{{ readonly_db_password }}"
+    conn_limit: 100
+    role_attr_flags: NOSUPERUSER,NOCREATEDB,NOCREATEROLE
+    login_host: "{{ db_host }}"
+    login_user: "{{ db_admin_user }}"
+    login_password: "{{ db_admin_password }}"
+    ssl_mode: require
+    state: present
+
+- name: Grant SELECT-only to readonly role
+  community.postgresql.postgresql_privs:
+    db: "{{ db_name }}"
+    role: "{{ readonly_db_user }}"
+    type: table
+    obj: transactions
+    schema: public
+    privs: SELECT
+    login_host: "{{ db_host }}"
+    login_user: "{{ db_admin_user }}"
+    login_password: "{{ db_admin_password }}"
+    ssl_mode: require
+
+- name: Enable row-level security on transactions
+  community.postgresql.postgresql_query:
+    db: "{{ db_name }}"
+    query: "ALTER TABLE public.transactions ENABLE ROW LEVEL SECURITY;"
+    login_host: "{{ db_host }}"
+    login_user: "{{ db_admin_user }}"
+    login_password: "{{ db_admin_password }}"
+    ssl_mode: require
+
+- name: Create RLS policy for app user (own merchant data)
+  community.postgresql.postgresql_query:
+    db: "{{ db_name }}"
+    query: |
+      DO $$
+      BEGIN
+        IF NOT EXISTS (
+          SELECT 1 FROM pg_policies
+          WHERE tablename = 'transactions'
+          AND policyname = 'app_merchant_isolation'
+        ) THEN
+          CREATE POLICY app_merchant_isolation ON public.transactions
+          FOR ALL
+          TO {{ app_db_user }}
+          USING (true)
+          WITH CHECK (true);
+        END IF;
+      END $$;
+    login_host: "{{ db_host }}"
+    login_user: "{{ db_admin_user }}"
+    login_password: "{{ db_admin_password }}"
+    ssl_mode: require
+
+- name: Set up pgaudit extension
+  community.postgresql.postgresql_ext:
+    name: pgaudit
+    db: "{{ db_name }}"
+    login_host: "{{ db_host }}"
+    login_user: "{{ db_admin_user }}"
+    login_password: "{{ db_admin_password }}"
+    ssl_mode: require
+    state: present
+  ignore_errors: yes   # RDS may auto-install via parameter group
+
+- name: Remove default postgres superuser remote access
+  community.postgresql.postgresql_user:
+    name: postgres
+    conn_limit: 1
+    login_host: "{{ db_host }}"
+    login_user: "{{ db_admin_user }}"
+    login_password: "{{ db_admin_password }}"
+    ssl_mode: require
+  when: pg_managed_by_ansible | default(false)

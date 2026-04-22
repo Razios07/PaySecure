@@ -1,0 +1,166 @@
+version: "3.9"
+
+services:
+  # ── PostgreSQL Primary ─────────────────────────────────
+  postgres-primary:
+    image: postgres:16-alpine
+    container_name: paysecure-postgres-primary
+    environment:
+      POSTGRES_DB: paysecure
+      POSTGRES_USER: paysecure_admin
+      POSTGRES_PASSWORD: dev_password_change_in_prod
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256"
+    command: >
+      postgres
+        -c wal_level=replica
+        -c max_wal_senders=3
+        -c wal_keep_size=64
+        -c hot_standby=on
+        -c log_connections=on
+        -c log_disconnections=on
+        -c log_statement=ddl
+        -c shared_preload_libraries=pg_stat_statements
+    volumes:
+      - postgres_primary_data:/var/lib/postgresql/data
+      - ./scripts/init-replica.sh:/docker-entrypoint-initdb.d/init-replica.sh:ro
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U paysecure_admin -d paysecure"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - paysecure-net
+
+  # ── PostgreSQL Replica ────────────────────────────────
+  postgres-replica:
+    image: postgres:16-alpine
+    container_name: paysecure-postgres-replica
+    environment:
+      PGUSER: replicator
+      PGPASSWORD: replicator_password
+      PRIMARY_HOST: postgres-primary
+      PRIMARY_PORT: 5432
+    command: >
+      bash -c "
+        until pg_basebackup -h postgres-primary -U replicator -D /var/lib/postgresql/data -P -Xs -R; do
+          echo 'Waiting for primary...'; sleep 3;
+        done &&
+        echo 'standby_mode=on' >> /var/lib/postgresql/data/recovery.conf 2>/dev/null || true &&
+        postgres
+      "
+    volumes:
+      - postgres_replica_data:/var/lib/postgresql/data
+    ports:
+      - "5433:5432"
+    depends_on:
+      postgres-primary:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U paysecure_admin -d paysecure"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks:
+      - paysecure-net
+
+  # ── PaySecure API ──────────────────────────────────────
+  api:
+    build:
+      context: ./app
+      dockerfile: Dockerfile
+      target: production
+    container_name: paysecure-api
+    environment:
+      NODE_ENV: development
+      PORT: 3000
+      DB_PRIMARY_HOST: postgres-primary
+      DB_REPLICA_HOST: postgres-replica
+      DB_PORT: 5432
+      DB_NAME: paysecure
+      DB_USER: paysecure_admin
+      DB_PASSWORD: dev_password_change_in_prod
+      LOG_LEVEL: debug
+      LOKI_HOST: http://loki:3100
+      RATE_LIMIT: "1000"
+    ports:
+      - "3000:3000"
+    depends_on:
+      postgres-primary:
+        condition: service_healthy
+      postgres-replica:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:3000/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    networks:
+      - paysecure-net
+
+  # ── Prometheus ─────────────────────────────────────────
+  prometheus:
+    image: prom/prometheus:v2.53.0
+    container_name: paysecure-prometheus
+    volumes:
+      - ./observability/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./observability/prometheus/rules:/etc/prometheus/rules:ro
+      - prometheus_data:/prometheus
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=7d
+      - --web.enable-lifecycle
+    ports:
+      - "9090:9090"
+    networks:
+      - paysecure-net
+
+  # ── Grafana ────────────────────────────────────────────
+  grafana:
+    image: grafana/grafana:11.1.0
+    container_name: paysecure-grafana
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin_dev_only
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+    volumes:
+      - ./observability/grafana/provisioning/datasources.yml:/etc/grafana/provisioning/datasources/datasources.yml:ro
+      - ./observability/grafana/provisioning/dashboards.yml:/etc/grafana/provisioning/dashboards/dashboards.yml:ro
+      - ./observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana_data:/var/lib/grafana
+    ports:
+      - "3001:3000"
+    depends_on:
+      - prometheus
+      - loki
+    networks:
+      - paysecure-net
+
+  # ── Loki ───────────────────────────────────────────────
+  loki:
+    image: grafana/loki:3.1.0
+    container_name: paysecure-loki
+    volumes:
+      - ./observability/loki/loki-config.yml:/etc/loki/local-config.yaml:ro
+      - loki_data:/loki
+    ports:
+      - "3100:3100"
+    command: -config.file=/etc/loki/local-config.yaml
+    networks:
+      - paysecure-net
+
+volumes:
+  postgres_primary_data:
+  postgres_replica_data:
+  prometheus_data:
+  grafana_data:
+  loki_data:
+
+networks:
+  paysecure-net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.20.0.0/24

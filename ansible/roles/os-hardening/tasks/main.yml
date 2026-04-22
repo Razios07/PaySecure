@@ -1,0 +1,182 @@
+---
+# OS hardening for PCI-DSS compliance
+
+- name: Update all packages
+  ansible.builtin.package:
+    name: "*"
+    state: latest
+
+- name: Install required security packages
+  ansible.builtin.package:
+    name:
+      - auditd
+      - aide
+      - fail2ban
+      - ufw
+      - libpam-pwquality
+      - unattended-upgrades
+    state: present
+
+# ── Kernel hardening ──────────────────────────────────────
+- name: Apply kernel sysctl hardening
+  ansible.posix.sysctl:
+    name: "{{ item.key }}"
+    value: "{{ item.value }}"
+    state: present
+    reload: yes
+    sysctl_file: /etc/sysctl.d/99-paysecure-hardening.conf
+  loop:
+    - { key: net.ipv4.ip_forward,                  value: "0" }
+    - { key: net.ipv4.conf.all.send_redirects,      value: "0" }
+    - { key: net.ipv4.conf.default.send_redirects,  value: "0" }
+    - { key: net.ipv4.conf.all.accept_redirects,    value: "0" }
+    - { key: net.ipv4.conf.all.secure_redirects,    value: "0" }
+    - { key: net.ipv4.conf.all.log_martians,        value: "1" }
+    - { key: net.ipv4.conf.all.rp_filter,           value: "1" }
+    - { key: net.ipv4.tcp_syncookies,               value: "1" }
+    - { key: net.ipv4.icmp_echo_ignore_broadcasts,  value: "1" }
+    - { key: net.ipv6.conf.all.disable_ipv6,        value: "1" }
+    - { key: kernel.randomize_va_space,             value: "2" }
+    - { key: kernel.dmesg_restrict,                 value: "1" }
+    - { key: kernel.core_uses_pid,                  value: "1" }
+    - { key: fs.suid_dumpable,                      value: "0" }
+
+# ── SSH hardening ─────────────────────────────────────────
+- name: Harden SSH configuration
+  ansible.builtin.lineinfile:
+    path: /etc/ssh/sshd_config
+    regexp: "^#?{{ item.key }}"
+    line: "{{ item.key }} {{ item.value }}"
+    state: present
+    validate: /usr/sbin/sshd -t -f %s
+  loop:
+    - { key: Protocol,                    value: "2" }
+    - { key: PermitRootLogin,             value: "no" }
+    - { key: PasswordAuthentication,      value: "no" }
+    - { key: ChallengeResponseAuthentication, value: "no" }
+    - { key: X11Forwarding,               value: "no" }
+    - { key: MaxAuthTries,                value: "3" }
+    - { key: ClientAliveInterval,         value: "300" }
+    - { key: ClientAliveCountMax,         value: "2" }
+    - { key: LoginGraceTime,              value: "30" }
+    - { key: AllowAgentForwarding,        value: "no" }
+    - { key: AllowTcpForwarding,          value: "no" }
+    - { key: PermitEmptyPasswords,        value: "no" }
+    - { key: UsePAM,                      value: "yes" }
+    - { key: Banner,                      value: "/etc/issue.net" }
+  notify: Restart SSH
+
+# ── Firewall ──────────────────────────────────────────────
+- name: Configure UFW defaults
+  community.general.ufw:
+    state: enabled
+    direction: "{{ item.direction }}"
+    policy: "{{ item.policy }}"
+  loop:
+    - { direction: incoming, policy: deny }
+    - { direction: outgoing, policy: allow }
+
+- name: Allow SSH inbound
+  community.general.ufw:
+    rule: allow
+    port: "22"
+    proto: tcp
+
+# ── Password policy ───────────────────────────────────────
+- name: Configure PAM password quality
+  ansible.builtin.blockinfile:
+    path: /etc/security/pwquality.conf
+    block: |
+      minlen = 14
+      dcredit = -1
+      ucredit = -1
+      lcredit = -1
+      ocredit = -1
+      maxrepeat = 3
+      reject_username = yes
+
+- name: Set password max age
+  ansible.builtin.lineinfile:
+    path: /etc/login.defs
+    regexp: "^PASS_MAX_DAYS"
+    line: "PASS_MAX_DAYS   90"
+
+- name: Set password min age
+  ansible.builtin.lineinfile:
+    path: /etc/login.defs
+    regexp: "^PASS_MIN_DAYS"
+    line: "PASS_MIN_DAYS   1"
+
+# ── Auditd ────────────────────────────────────────────────
+- name: Deploy audit rules (PCI-DSS)
+  ansible.builtin.copy:
+    dest: /etc/audit/rules.d/pci-dss.rules
+    mode: "0640"
+    content: |
+      # PCI-DSS Audit Rules
+      -D
+      -b 8192
+      -f 1
+
+      # Logins and auth
+      -w /var/log/lastlog -p wa -k logins
+      -w /var/run/faillock -p wa -k logins
+      -w /etc/passwd -p wa -k identity
+      -w /etc/group -p wa -k identity
+      -w /etc/shadow -p wa -k identity
+      -w /etc/sudoers -p wa -k sudoers
+      -w /etc/sudoers.d -p wa -k sudoers
+
+      # Privileged commands
+      -a always,exit -F path=/usr/bin/sudo -F perm=x -F auid>=1000 -F auid!=unset -k privileged
+      -a always,exit -F path=/usr/bin/su -F perm=x -F auid>=1000 -F auid!=unset -k privileged
+      -a always,exit -F path=/bin/su -F perm=x -F auid>=1000 -F auid!=unset -k privileged
+
+      # File access
+      -a always,exit -F arch=b64 -S open,openat,creat -F exit=-EACCES -F auid>=1000 -F auid!=unset -k access
+      -a always,exit -F arch=b64 -S open,openat,creat -F exit=-EPERM -F auid>=1000 -F auid!=unset -k access
+
+      # System calls
+      -a always,exit -F arch=b64 -S adjtimex -S settimeofday -k time-change
+      -a always,exit -F arch=b64 -S clock_settime -k time-change
+      -w /etc/localtime -p wa -k time-change
+
+      # Module loading
+      -w /sbin/insmod -p x -k modules
+      -w /sbin/rmmod  -p x -k modules
+      -w /sbin/modprobe -p x -k modules
+
+      # Make rules immutable (reboot required to change)
+      -e 2
+  notify: Reload auditd
+
+- name: Enable and start auditd
+  ansible.builtin.service:
+    name: auditd
+    state: started
+    enabled: yes
+
+# ── Disable unused services ───────────────────────────────
+- name: Disable unnecessary services
+  ansible.builtin.service:
+    name: "{{ item }}"
+    state: stopped
+    enabled: no
+  loop:
+    - bluetooth
+    - cups
+    - avahi-daemon
+    - rpcbind
+  ignore_errors: yes
+
+# ── Legal banner ──────────────────────────────────────────
+- name: Set login banner
+  ansible.builtin.copy:
+    dest: /etc/issue.net
+    content: |
+      ############################################################
+      AUTHORIZED ACCESS ONLY. This system is monitored.
+      Unauthorized access is prohibited and may be subject to
+      criminal prosecution. All activity is logged.
+      ############################################################
+    mode: "0644"

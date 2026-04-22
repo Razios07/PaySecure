@@ -1,0 +1,16 @@
+# TYPE  DATABASE        USER            ADDRESS                 METHOD
+# PCI-DSS: Only scram-sha-256, only over SSL, no trust/password
+
+# Local connections for postgres user only
+local   all             postgres                                peer
+
+# App user – require SSL + scram-sha-256
+hostssl {{ db_name }}   {{ app_db_user }}     10.0.0.0/8   scram-sha-256
+hostssl {{ db_name }}   {{ readonly_db_user }} 10.0.0.0/8  scram-sha-256
+
+# Admin user – require SSL + scram-sha-256 from private subnet only
+hostssl all             {{ db_admin_user }}   10.0.0.0/8   scram-sha-256
+
+# Deny everything else
+host    all             all             0.0.0.0/0               reject
+host    all             all             ::/0                    reject

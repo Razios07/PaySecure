@@ -1,0 +1,147 @@
+groups:
+  - name: paysecure.slo
+    interval: 30s
+    rules:
+      # SLO: Transaction success rate > 99.9%
+      - alert: TransactionSuccessRateBelowSLO
+        expr: |
+          (
+            sum(rate(paysecure_transactions_total{status="completed"}[5m]))
+            /
+            sum(rate(paysecure_transactions_total[5m]))
+          ) < 0.999
+        for: 2m
+        labels:
+          severity: critical
+          team: payments
+        annotations:
+          summary: "Transaction success rate below SLO (99.9%)"
+          description: "Current rate: {{ $value | humanizePercentage }}. SLO breach."
+
+      # SLO: P99 latency < 500ms
+      - alert: TransactionLatencyP99High
+        expr: |
+          histogram_quantile(0.99,
+            sum(rate(paysecure_transaction_duration_seconds_bucket[5m])) by (le)
+          ) > 0.5
+        for: 3m
+        labels:
+          severity: warning
+          team: payments
+        annotations:
+          summary: "P99 transaction latency above 500ms"
+          description: "P99 latency: {{ $value | humanizeDuration }}"
+
+      # SLO: Error rate
+      - alert: HighErrorRate
+        expr: |
+          sum(rate(paysecure_transactions_total{status="error"}[5m])) > 5
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "High payment error rate"
+          description: "{{ $value | humanize }} errors/sec"
+
+  - name: paysecure.infrastructure
+    rules:
+      # Pod availability
+      - alert: PaysecurePodDown
+        expr: |
+          kube_deployment_status_replicas_available{deployment="paysecure-api", namespace="paysecure"}
+          < kube_deployment_spec_replicas{deployment="paysecure-api", namespace="paysecure"}
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "PaySecure pod(s) unavailable"
+          description: "Available: {{ $value }}"
+
+      - alert: PaysecureAllPodsDown
+        expr: |
+          kube_deployment_status_replicas_available{deployment="paysecure-api", namespace="paysecure"} == 0
+        for: 30s
+        labels:
+          severity: critical
+          pagerduty: "true"
+        annotations:
+          summary: "ALL PaySecure pods are down - complete outage"
+
+      # HPA at max
+      - alert: HPAAtMaxReplicas
+        expr: |
+          kube_horizontalpodautoscaler_status_current_replicas{hpa="paysecure-api"}
+          >= kube_horizontalpodautoscaler_spec_max_replicas{hpa="paysecure-api"}
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "HPA at max replicas - may need scaling limit increase"
+
+      # DB pool exhaustion
+      - alert: DBPoolNearExhaustion
+        expr: |
+          (paysecure_db_pool_size - paysecure_db_pool_idle) / paysecure_db_pool_size > 0.85
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "DB connection pool >85% utilized"
+          description: "Role: {{ $labels.role }}, utilization: {{ $value | humanizePercentage }}"
+
+  - name: paysecure.database
+    rules:
+      # RDS replication lag
+      - alert: RDSReplicaLagHigh
+        expr: aws_rds_replica_lag_average > 30
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "RDS replica lag > 30 seconds"
+          description: "Lag: {{ $value }}s on {{ $labels.dbinstance_identifier }}"
+
+      - alert: RDSReplicaLagCritical
+        expr: aws_rds_replica_lag_average > 120
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "RDS replica lag > 2 minutes - replica unreliable for reads"
+
+      # RDS CPU
+      - alert: RDSHighCPU
+        expr: aws_rds_cpuutilization_average > 80
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "RDS CPU > 80%"
+
+  - name: paysecure.node
+    rules:
+      - alert: NodeHighCPU
+        expr: 100 - (avg by(instance) (rate(node_cpu_seconds_total{mode="idle"}[5m])) * 100) > 85
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Node CPU > 85%: {{ $labels.instance }}"
+
+      - alert: NodeHighMemory
+        expr: |
+          (node_memory_MemTotal_bytes - node_memory_MemAvailable_bytes) / node_memory_MemTotal_bytes > 0.85
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Node memory > 85%: {{ $labels.instance }}"
+
+      - alert: NodeDiskSpaceLow
+        expr: |
+          (node_filesystem_avail_bytes{fstype!="tmpfs"} / node_filesystem_size_bytes) < 0.15
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Node disk < 15% free: {{ $labels.instance }} {{ $labels.mountpoint }}"

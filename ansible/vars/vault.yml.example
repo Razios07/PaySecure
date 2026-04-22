@@ -1,0 +1,12 @@
+# Create this vault file with:
+#   ansible-vault create ansible/vars/vault.yml
+#
+# Required variables:
+#   vault_db_admin_password: <RDS master password from Secrets Manager>
+#   vault_app_db_password:   <application DB user password>
+#   vault_readonly_db_password: <read-only replica user password>
+#
+# Retrieve from Secrets Manager:
+#   aws secretsmanager get-secret-value \
+#     --secret-id paysecure/rds/master-credentials \
+#     --query SecretString --output text | jq .

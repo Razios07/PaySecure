@@ -1,0 +1,10 @@
+---
+- name: Restart SSH
+  ansible.builtin.service:
+    name: sshd
+    state: restarted
+
+- name: Reload auditd
+  ansible.builtin.service:
+    name: auditd
+    state: restarted

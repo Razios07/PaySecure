@@ -1,0 +1,73 @@
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: paysecure-api-pdb
+  namespace: paysecure
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app: paysecure-api
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: paysecure-api-netpol
+  namespace: paysecure
+spec:
+  podSelector:
+    matchLabels:
+      app: paysecure-api
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    # Allow from ALB controller namespace
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: TCP
+          port: 3000
+    # Allow from Prometheus
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - protocol: TCP
+          port: 3000
+  egress:
+    # Allow DNS
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # Allow HTTPS to AWS APIs (Secrets Manager, etc.)
+    - ports:
+        - protocol: TCP
+          port: 443
+    # Allow RDS PostgreSQL
+    - ports:
+        - protocol: TCP
+          port: 5432
+    # Allow Loki
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - protocol: TCP
+          port: 3100
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: paysecure-db-secret-arn
+  namespace: paysecure
+type: Opaque
+stringData:
+  # Populated by CI/CD pipeline via kubectl create secret
+  secret_arn: "REPLACE_WITH_SECRET_ARN_FROM_TERRAFORM_OUTPUT"
